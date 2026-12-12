@@ -1,7 +1,7 @@
-#include <Wire.h>
 #include <EEPROM.h>
-#include <si5351.h>
+#include "Modulator.h"
 #include "Rotary.h"
+#include "Si5351Synth.h"
 #include "SSD1306Ascii.h"
 #include "SSD1306AsciiAvrI2c.h"
 
@@ -21,11 +21,17 @@
 #define I2C_ADDRESS 0x3C
 
 // Si5351
-#define CORRECTION_FACTOR 140150
+#define CORRECTION_PPB 140150L   // kristal sapması (milyarda bir)
+#define XTAL_HZ (25000000UL + 25L * CORRECTION_PPB / 1000L)
 
 // FREKANS sınırları
 #define MIN_FREQ_HZ  8000UL
-#define MAX_FREQ_HZ  160000000UL
+// Datasheet 200 MHz der. Bu çipte PLL kilidi 305-312 MHz'de kopuyor ve çip
+// ısındıkça sınır düşüyor; 300 MHz iki PLL yüklüyken de kilitli kalıyor.
+#define MAX_FREQ_HZ  300000000UL
+
+// Son değişiklikten bu kadar sonra EEPROM'a yazılır (her tıkta yazıp aşındırmamak için)
+#define SAVE_DELAY_MS 2000UL
 
 // EEPROM yerleşimi
 #define EEPROM_FREQ0_ADDR 0
@@ -33,43 +39,67 @@
 #define EEPROM_FREQ2_ADDR (EEPROM_FREQ1_ADDR + sizeof(uint32_t))
 #define EEPROM_STATE_ADDR (EEPROM_FREQ2_ADDR + sizeof(uint32_t))
 #define EEPROM_MAGIC 0x42
+#define EEPROM_MOD_ADDR (EEPROM_STATE_ADDR + 4)   // modülasyon ayarları
+#define EEPROM_MOD_MAGIC 0x4D
 
 // ileri deklarasyonlar
 void rotaryEncoder();
 void drawScreen();
 void drawFrequency();
 void drawClockHeader();
-void setSiFreq(uint32_t hz);
-void setSiFreqForClock(uint8_t clk, uint32_t hz);
+void drawModulation();
+void drawMenu();
+void drawStatus();
+void applyClocks();
+void markDirty();
 void changeSelectedDigitValue(int dir);
 void changeSelectedDigitPos(int dir);
+void toggleMenu();
+void changeMenuItem(int dir);
+void changeMenuValue(int dir);
 void handleClockButton(uint8_t pin, uint8_t clkIdx);
-void saveFreqToEEPROM(uint8_t clk);
 void loadFreqsFromEEPROM();
-void saveState();
+void saveToEEPROM();
 void loadState();
 
 // global
 SSD1306AsciiAvrI2c display;
-Si5351 si5351;
+Si5351Synth synth;
 Rotary encoder(ENCODER_PIN_A, ENCODER_PIN_B);
 
-volatile int encoderMove = 0;
+volatile int8_t encoderMove = 0;   // birikmiş adım sayısı
 
-// Her clock için ayrı frekans
-uint32_t clkFreqHz[3] = { 1000000UL, 1000000UL, 1000000UL }; // CLK0/1/2 default 1 MHz
-uint32_t currentFreqHz = 1000000UL; // ekranda gösterilen (seçili clock’un aynası)
+// CLK0/1/2: frekans, açık/kapalı, güç, modülasyon, ton (x50 Hz), FM sapma, AM derinlik
+Channel clk[3] = {
+  { 1000000UL, true,  0, MOD_OFF, TONE_MAX, 2, 3 },
+  { 1000000UL, false, 0, MOD_OFF, TONE_MAX, 2, 3 },
+  { 1000000UL, false, 0, MOD_OFF, TONE_MAX, 2, 3 },
+};
 int selectedDigit = 8;              // 0..8 (9 rakam)
 
 // UI durumları (CLK header)
 int  selectedClock = 0;                        // 0..2
-bool clkEnabled[3]  = { true, false, false };  // şimdilik sadece CLK0 açık
+
+// Kanal menüsü
+enum MenuItem : uint8_t { ITEM_OUTPUT, ITEM_POWER, ITEM_MOD, ITEM_TONE, ITEM_RANGE, ITEM_COUNT };
+bool    menuOpen = false;
+uint8_t menuItem = ITEM_POWER;
+
+// EEPROM'a yazılmayı bekleyen değişiklik
+bool          dirty = false;
+unsigned long dirtySince = 0;
 
 // Font / ekran sabitleri
 const uint8_t CHAR_W   = 6;
 const uint8_t SCREEN_W = 128;
-const uint8_t SCREEN_H = 64;
-const uint8_t ROW_H_1X = 8;
+const uint8_t LINE_CHARS = 21;
+
+// Ekranda şu an ne olduğu: yalnızca değişen yerler çizilir
+char    shownLine[8][LINE_CHARS + 1];
+uint8_t shownInvert = 0;       // bit n: satır n ters
+char    shownDigits[10];
+int8_t  shownDigit;
+uint8_t shownHeader;
 
 // 10^n tablosu
 const uint32_t pow10table[9] = {
@@ -85,67 +115,115 @@ static inline uint16_t addrForClk(uint8_t clk) {
   }
 }
 
-void saveFreqToEEPROM(uint8_t clk) {
-  EEPROM.put(addrForClk(clk), clkFreqHz[clk]);
-}
-
 void loadFreqsFromEEPROM() {
-  uint32_t f;
-
-  EEPROM.get(EEPROM_FREQ0_ADDR, f);
-  clkFreqHz[0] = (f >= MIN_FREQ_HZ && f <= MAX_FREQ_HZ) ? f : 1000000UL;
-
-  EEPROM.get(EEPROM_FREQ1_ADDR, f);
-  clkFreqHz[1] = (f >= MIN_FREQ_HZ && f <= MAX_FREQ_HZ) ? f : 1000000UL;
-
-  EEPROM.get(EEPROM_FREQ2_ADDR, f);
-  clkFreqHz[2] = (f >= MIN_FREQ_HZ && f <= MAX_FREQ_HZ) ? f : 1000000UL;
+  for (uint8_t i = 0; i < 3; i++) {
+    uint32_t f;
+    EEPROM.get(addrForClk(i), f);
+    clk[i].hz = (f >= MIN_FREQ_HZ && f <= MAX_FREQ_HZ) ? f : 1000000UL;
+  }
 }
 
-void saveState() {
-  struct State { uint8_t magic; uint8_t selected; uint8_t mask; uint8_t rsv; } st;
-  st.magic   = EEPROM_MAGIC;
-  st.selected= (uint8_t)selectedClock;
-  st.mask    = (clkEnabled[0]?1:0) | (clkEnabled[1]?2:0) | (clkEnabled[2]?4:0);
-  st.rsv     = 0;
+// drive: kanal başına 2 bit (eski sürümde hep 0 = 2 mA yazılıyordu, uyumlu)
+struct State { uint8_t magic; uint8_t selected; uint8_t mask; uint8_t drive; };
+struct ModState { uint8_t mod, tone, dev, depth; };
+
+// EEPROM.put yalnızca değişen byte'ları yazar
+void saveToEEPROM() {
+  State st = { EEPROM_MAGIC, (uint8_t)selectedClock, 0, 0 };
+  for (uint8_t i = 0; i < 3; i++) {
+    EEPROM.put(addrForClk(i), clk[i].hz);
+    if (clk[i].on) st.mask |= 1 << i;
+    st.drive |= clk[i].drive << (2 * i);
+  }
   EEPROM.put(EEPROM_STATE_ADDR, st);
+
+  EEPROM.update(EEPROM_MOD_ADDR, EEPROM_MOD_MAGIC);
+  for (uint8_t i = 0; i < 3; i++) {
+    ModState m = { clk[i].mod, clk[i].tone, clk[i].dev, clk[i].depth };
+    EEPROM.put(EEPROM_MOD_ADDR + 1 + i * sizeof(m), m);
+  }
+  dirty = false;
+}
+
+void markDirty() {
+  dirty = true;
+  dirtySince = millis();
 }
 
 void loadState() {
-  struct State { uint8_t magic; uint8_t selected; uint8_t mask; uint8_t rsv; } st;
+  State st;
   EEPROM.get(EEPROM_STATE_ADDR, st);
   if (st.magic == EEPROM_MAGIC) {
     selectedClock = st.selected % 3;
-    clkEnabled[0] = st.mask & 0x01;
-    clkEnabled[1] = st.mask & 0x02;
-    clkEnabled[2] = st.mask & 0x04;
+    for (uint8_t i = 0; i < 3; i++) {
+      clk[i].on    = st.mask & (1 << i);
+      clk[i].drive = (st.drive >> (2 * i)) & 0x03;
+    }
+  }
+
+  if (EEPROM.read(EEPROM_MOD_ADDR) != EEPROM_MOD_MAGIC) return;   // eski sürümden geçiş
+  for (uint8_t i = 0; i < 3; i++) {
+    ModState m;
+    EEPROM.get(EEPROM_MOD_ADDR + 1 + i * sizeof(m), m);
+    if (m.mod >= MOD_COUNT || m.tone < 1 || m.tone > TONE_MAX || m.dev >= DEV_COUNT || m.depth > 3) continue;
+    clk[i].mod   = m.mod;
+    clk[i].tone  = m.tone;
+    clk[i].dev   = m.dev;
+    clk[i].depth = m.depth;
   }
 }
 
 // encoder interrupt
 void rotaryEncoder() {
   uint8_t r = encoder.process();
-  if (r == DIR_CW) encoderMove = 1;
-  else if (r == DIR_CCW) encoderMove = -1;
+  if (r == DIR_CW && encoderMove < 100) encoderMove++;
+  else if (r == DIR_CCW && encoderMove > -100) encoderMove--;
 }
 
-// Merkeze yazdırma yardımcı fonksiyonu (1X/2X + invert)
-void centerPrint(const char* txt, uint8_t row, uint8_t scale = 1, bool invert = false) {
-  int wpx = (int)strlen(txt) * CHAR_W * (scale == 2 ? 2 : 1);
-  int x   = (SCREEN_W - wpx) / 2;
-  if (x < 0) x = 0; // taşarsa en sola yasla
+// --- Ekran yardımcıları ---
+void clearScreen() {
+  I2cLock lock;
+  display.clear();
+  memset(shownLine, 0, sizeof(shownLine));
+  memset(shownDigits, 0, sizeof(shownDigits));
+  shownDigit  = -1;
+  shownHeader = 0xFF;
+}
 
+void printAt(uint8_t x, uint8_t row, const char* txt, uint8_t scale = 1, bool invert = false) {
+  I2cLock lock;
   if (scale == 2) display.set2X(); else display.set1X();
   display.setCursor(x, row);
-  if (invert) display.setInvertMode(true);
+  display.setInvertMode(invert);
   display.print(txt);
-  if (invert) display.setInvertMode(false);
-  display.set1X(); // geri dön
+  display.setInvertMode(false);
+}
+
+// Merkeze yazdırma (1X/2X + invert)
+void centerPrint(const char* txt, uint8_t row, uint8_t scale = 1, bool invert = false) {
+  int x = (SCREEN_W - (int)strlen(txt) * CHAR_W * scale) / 2;
+  printAt(x < 0 ? 0 : x, row, txt, scale, invert);   // taşarsa en sola yasla
+}
+
+// Satırın ilk 'width' karakterini yazar, kalanı boşlukla doldurur; aynısı zaten
+// ekrandaysa dokunmaz.
+void printLine(uint8_t row, const char* txt, bool invert = false, uint8_t width = LINE_CHARS) {
+  char line[LINE_CHARS + 1];
+  uint8_t n = 0;
+  while (n < width && txt[n]) { line[n] = txt[n]; n++; }
+  while (n < width) line[n++] = ' ';
+  line[n] = '\0';
+  bool wasInvert = shownInvert & (1 << row);
+  if (wasInvert == invert && strcmp(line, shownLine[row]) == 0) return;
+
+  strcpy(shownLine[row], line);
+  if (invert) shownInvert |= 1 << row; else shownInvert &= ~(1 << row);
+  printAt(1, row, line, 1, invert);
 }
 
 // Açılış splash (logo gibi metin)
 void showSplash(uint16_t ms = 1200, uint8_t gapRows1x = 1) {
-  display.clear();
+  clearScreen();
 
   const uint8_t titleRow = 2;   // 2X başlığın başlangıç satırı
   centerPrint("SG-5351", titleRow, /*scale=*/2, /*invert=*/true);
@@ -157,7 +235,7 @@ void showSplash(uint16_t ms = 1200, uint8_t gapRows1x = 1) {
   centerPrint("Semih Guzelel", textRow, /*scale=*/1, /*invert=*/false);
 
   delay(ms);
-  display.clear();
+  clearScreen();
 }
 
 void setup() {
@@ -176,26 +254,18 @@ void setup() {
   display.setFont(Adafruit5x7);
   display.clear();
 
-  showSplash(5000);
-
   // EEPROM'dan yükle
   loadFreqsFromEEPROM();
   loadState();
 
-  // Seçili clock’un frekansını currentFreqHz olarak yansıt
-  currentFreqHz = clkFreqHz[selectedClock];
+  // si5351 başlat (splash'ten önce: çıkışlar beklemesin)
+  while (!synth.begin(XTAL_HZ)) {
+    centerPrint("No Si5351!", 3);
+    delay(500);
+  }
+  applyClocks();
 
-  // si5351 başlat
-  si5351.init(SI5351_CRYSTAL_LOAD_8PF, 25000000UL, 0);
-  si5351.set_correction(CORRECTION_FACTOR, SI5351_PLL_INPUT_XO);
-
-  // Tüm clock’ların frekansını yaz ve enable durumunu uygula
-  setSiFreqForClock(0, clkFreqHz[0]);
-  setSiFreqForClock(1, clkFreqHz[1]);
-  setSiFreqForClock(2, clkFreqHz[2]);
-  si5351.output_enable(SI5351_CLK0, clkEnabled[0]);
-  si5351.output_enable(SI5351_CLK1, clkEnabled[1]);
-  si5351.output_enable(SI5351_CLK2, clkEnabled[2]);
+  showSplash(5000);
 
   // encoder interrupt
   attachInterrupt(digitalPinToInterrupt(ENCODER_PIN_A), rotaryEncoder, CHANGE);
@@ -207,9 +277,11 @@ void setup() {
 // --- SADECE HEADERI ÇİZER (1X, row=0) ---
 void drawClockHeader() {
   const uint8_t row = 0;
-  display.set1X();
 
-  const char* labels[3] = { "CH1", "CH2", "CH3" };
+  uint8_t header = selectedClock;
+  for (uint8_t i = 0; i < 3; i++) if (clk[i].on) header |= 4 << i;
+  if (header == shownHeader) return;
+  shownHeader = header;
 
   // 1X fontta her karakter 6px (CHAR_W). Slot metni 5 karakter: " CHx " veya "-CHx-"
   const int slotChars   = 5;
@@ -219,7 +291,7 @@ void drawClockHeader() {
   const int x0          = (SCREEN_W - totalW) / 2; // EKRANIN TAM ORTASINA
 
   auto printSeg = [&](int xpx, uint8_t idx) {
-    bool enabled  = clkEnabled[idx];
+    bool enabled  = clk[idx].on;
     bool selected = (selectedClock == (int)idx);
 
     // 5 KARAKTER SABİT SLOT
@@ -230,10 +302,7 @@ void drawClockHeader() {
       slot[0]=' '; slot[1]='C'; slot[2]='H'; slot[3]='1'+idx; slot[4]=' '; slot[5]='\0';
     }
 
-    display.setCursor(xpx, row);
-    if (enabled) display.setInvertMode(true);
-    display.print(slot);
-    if (enabled) display.setInvertMode(false);
+    printAt(xpx, row, slot, 1, enabled);
   };
 
   // X pozisyonları: x0, x0 + (slotW+gapPx), x0 + 2*(slotW+gapPx)
@@ -242,149 +311,167 @@ void drawClockHeader() {
   printSeg(x0 + 2 * (slotW + gapPx), 2);
 }
 
-// --- FREKANS GÖRÜNTÜSÜ (MEVCUT METOD) ---
+// --- FREKANS GÖRÜNTÜSÜ (2X: üstte "ddd.ddd", altta ".ddd") ---
+// Yalnızca değişen haneleri çizer; tam silme yok, titreme yok.
 void drawFrequency() {
+  const uint8_t charW2x = CHAR_W * 2;
+  const uint8_t topX    = (SCREEN_W - 7 * charW2x) / 2;
+  const uint8_t botX    = (SCREEN_W - 4 * charW2x) / 2 + charW2x + 6;
+  const uint8_t topRow  = 2;
+  const uint8_t botRow  = 4;   // iki satır bitişik; 1. ve 6. satır boşluk payı
+
   char num[10];
-  sprintf(num, "%09lu", currentFreqHz);
+  sprintf(num, "%09lu", clk[selectedClock].hz);
 
-  const uint8_t kScale  = 2;
-  const uint8_t charW2x = CHAR_W * kScale;
-
-  const uint8_t topChars = 7;  // "ddd.ddd"
-  const uint8_t botChars = 4;  // ".ddd"
-
-  const uint8_t gapRows1x    = 1;
-  const uint8_t botShiftChars = 1;
-
-  int16_t topX = (SCREEN_W - topChars * charW2x) / 2;
-  int16_t botX = ((SCREEN_W - botChars * charW2x) / 2 + botShiftChars * charW2x) + 6;
-
-  const uint8_t rowsTotal1x = SCREEN_H / ROW_H_1X;    // 8
-  const uint8_t rowsNeed1x  = 2 * kScale + gapRows1x; // 5
-
-  uint8_t startRow = (rowsTotal1x > rowsNeed1x)
-                     ? (uint8_t)(((rowsTotal1x - rowsNeed1x) / 2) + 1)
-                     : 0;
-  if (startRow + rowsNeed1x > rowsTotal1x)
-    startRow = rowsTotal1x - rowsNeed1x;
-
-  const uint8_t topRow2x = startRow;
-  const uint8_t botRow2x = startRow + kScale + gapRows1x;
-
-  display.clear();
-  display.set2X();
-
-  display.setCursor(topX, topRow2x);
-
-  if (selectedDigit == 0) display.setInvertMode(true);
-  display.print(num[0]); display.setInvertMode(false);
-
-  if (selectedDigit == 1) display.setInvertMode(true);
-  display.print(num[1]); display.setInvertMode(false);
-
-  if (selectedDigit == 2) display.setInvertMode(true);
-  display.print(num[2]); display.setInvertMode(false);
-
-  display.print('.');
-
-  if (selectedDigit == 3) display.setInvertMode(true);
-  display.print(num[3]); display.setInvertMode(false);
-
-  if (selectedDigit == 4) display.setInvertMode(true);
-  display.print(num[4]); display.setInvertMode(false);
-
-  if (selectedDigit == 5) display.setInvertMode(true);
-  display.print(num[5]); display.setInvertMode(false);
-
-  display.setCursor(botX, botRow2x);
-  display.print('.');
-
-  if (selectedDigit == 6) display.setInvertMode(true);
-  display.print(num[6]); display.setInvertMode(false);
-
-  if (selectedDigit == 7) display.setInvertMode(true);
-  display.print(num[7]); display.setInvertMode(false);
-
-  if (selectedDigit == 8) display.setInvertMode(true);
-  display.print(num[8]); display.setInvertMode(false);
-
-  display.set1X();
-}
-
-
-// ekranı çiz: önce frekans, sonra header
-void drawScreen() {
-  drawFrequency();
-  drawClockHeader();
-}
-
-// --- Seçili clock'a frekans yazan sarmalayıcı (artık sadece seçiliye yazıyor) ---
-void setSiFreq(uint32_t hz) {
-  setSiFreqForClock((uint8_t)selectedClock, hz);
-}
-
-void setSiFreqForClock(uint8_t clk, uint32_t hz) {
-  uint64_t f100 = (uint64_t)hz * 100ULL;
-  switch (clk) {
-    case 0: si5351.set_freq(f100, SI5351_CLK0); break;
-    case 1: si5351.set_freq(f100, SI5351_CLK1); break;
-    case 2: si5351.set_freq(f100, SI5351_CLK2); break;
+  if (shownDigits[0] == '\0') {  // ilk çizim: noktalar
+    printAt(topX + 3 * charW2x, topRow, ".", 2);
+    printAt(botX, botRow, ".", 2);
   }
-  si5351.output_enable((si5351_clock)clk, clkEnabled[clk]);
+
+  for (int8_t i = 0; i < 9; i++) {
+    bool wasSel = (i == shownDigit), isSel = (i == selectedDigit);
+    if (num[i] == shownDigits[i] && wasSel == isSel) continue;
+
+    char digit[2] = { num[i], '\0' };
+    if (i < 6) printAt(topX + (i + (i >= 3 ? 1 : 0)) * charW2x, topRow, digit, 2, isSel);
+    else       printAt(botX + (i - 5) * charW2x, botRow, digit, 2, isSel);
+  }
+
+  memcpy(shownDigits, num, sizeof(shownDigits));
+  shownDigit = selectedDigit;
+}
+
+// "2.5 kHz" / "160 Hz" ya da "57%"; modülasyon kapalıysa "-"
+void formatRange(const Channel &c, char* out, uint8_t size) {
+  uint32_t dev = c.deviationHz();
+  if (c.mod == MOD_AM)      snprintf(out, size, "%u%%", c.amDepthPct());
+  else if (c.mod != MOD_FM) snprintf(out, size, "-");
+  else if (dev < 1000)      snprintf(out, size, "%lu Hz", dev);
+  else                      snprintf(out, size, "%lu.%lu kHz", dev / 1000, dev % 1000 / 100);
+}
+
+// --- MODÜLASYON ÖZETİ: alt frekans satırının solundaki boşlukta iki kısa satır ---
+void drawModulation() {
+  const Channel &c = clk[selectedClock];
+  const uint8_t width = 9;   // sağında ".ddd" başlıyor
+  char tone[width + 1] = "", range[12] = "";
+  if (c.mod != MOD_OFF) {
+    snprintf(tone, sizeof(tone), "%s %uHz", c.mod == MOD_AM ? "AM" : "FM", c.tone * TONE_STEP_HZ);
+    formatRange(c, range, sizeof(range));
+  }
+  printLine(4, tone, false, width);
+  printLine(5, range, false, width);
+}
+
+// --- KANAL MENÜSÜ (satır 2..6) ---
+void drawMenu() {
+  static const char* const modText[]   = { "OFF", "AM", "FM" };
+  static const char* const powerText[] = { "2mA ~-1dBm", "4mA ~+5dBm", "6mA ~+8dBm", "8mA ~+10dBm" };
+  const Channel &c = clk[selectedClock];
+
+  for (uint8_t item = 0; item < ITEM_COUNT; item++) {
+    const char* label = "";
+    char value[13] = "-";
+    switch (item) {
+      case ITEM_OUTPUT: label = "Output"; strcpy(value, c.on ? "ON" : "OFF"); break;
+      case ITEM_POWER:  label = "Power";  strcpy(value, powerText[c.drive]);  break;
+      case ITEM_MOD:    label = "Mod";    strcpy(value, modText[c.mod]);      break;
+      case ITEM_TONE:
+        label = "Tone";
+        if (c.mod != MOD_OFF) snprintf(value, sizeof(value), "%u Hz", c.tone * TONE_STEP_HZ);
+        break;
+      case ITEM_RANGE:
+        label = c.mod == MOD_AM ? "Depth" : "Deviation";
+        formatRange(c, value, sizeof(value));
+        break;
+    }
+    char line[LINE_CHARS + 1];
+    snprintf(line, sizeof(line), "%-9s%12s", label, value);
+    printLine(2 + item, line, item == menuItem);
+  }
+}
+
+// --- ALT SATIR: sürüş gücü, VCO (MHz) ve PLL durumu ---
+void drawStatus() {
+  static const char* const text[] = { "OFF", "LOCK", "UNLOCK!", "NO PLL" };
+
+  uint8_t  ch  = (uint8_t)selectedClock;
+  uint16_t vco = synth.vcoHz(ch) / 1000000UL;
+  char line[LINE_CHARS + 1];
+  snprintf(line, sizeof(line), "%umA VCO%4u%c %8s",
+           2 * (clk[ch].drive + 1), vco,
+           vco > Si5351Synth::VCO_SPEC_MAX / 1000000UL ? '+' : ' ',   // '+' = spec üstü
+           text[synth.status(ch)]);
+  printLine(7, line);
+}
+
+// ekranı çiz
+void drawScreen() {
+  drawClockHeader();
+  if (menuOpen) {
+    drawMenu();
+  } else {
+    drawFrequency();
+    drawModulation();
+  }
+  drawStatus();
+}
+
+// --- Kanalları çipe uygula ---
+void applyClocks() {
+  synth.apply(clk, (uint8_t)selectedClock);
 }
 
 void changeSelectedDigitValue(int dir) {
   uint32_t step = pow10table[selectedDigit];
-  uint32_t oldFreq = currentFreqHz;
+  uint32_t &hz  = clk[selectedClock].hz;
+  uint32_t old  = hz;
 
-  if (dir > 0) {
-    uint8_t digitVal = (currentFreqHz / step) % 10;
-    digitVal++;
-    if (digitVal <= 9) {
-      uint32_t newFreq =
-        (currentFreqHz / (step * 10)) * (step * 10) +
-        (uint32_t)digitVal * step +
-        (currentFreqHz % step);
-      currentFreqHz = newFreq;
-    } else {
-      uint32_t newFreq =
-        (currentFreqHz / (step * 10)) * (step * 10) +
-        (currentFreqHz % step);
-      currentFreqHz = newFreq;
-      if (currentFreqHz + (step * 10) <= MAX_FREQ_HZ) currentFreqHz += (step * 10);
-      else currentFreqHz = MAX_FREQ_HZ;
-    }
-  } else {
-    uint8_t digitVal = (currentFreqHz / step) % 10;
-    if (digitVal > 0) {
-      digitVal--;
-      uint32_t newFreq =
-        (currentFreqHz / (step * 10)) * (step * 10) +
-        (uint32_t)digitVal * step +
-        (currentFreqHz % step);
-      currentFreqHz = newFreq;
-    } else {
-      uint32_t newFreq =
-        (currentFreqHz / (step * 10)) * (step * 10) +
-        9UL * step +
-        (currentFreqHz % step);
-      currentFreqHz = newFreq;
-      if (currentFreqHz >= (step * 10) + MIN_FREQ_HZ) currentFreqHz -= (step * 10);
-      else currentFreqHz = MIN_FREQ_HZ;
-    }
+  if (dir > 0) hz = (MAX_FREQ_HZ - hz > step) ? hz + step : MAX_FREQ_HZ;
+  else         hz = (hz - MIN_FREQ_HZ > step) ? hz - step : MIN_FREQ_HZ;
+
+  if (hz != old) {
+    applyClocks();
+    markDirty();
   }
+}
 
-  if (currentFreqHz > MAX_FREQ_HZ) currentFreqHz = MAX_FREQ_HZ;
-  if (currentFreqHz < MIN_FREQ_HZ) currentFreqHz = MIN_FREQ_HZ;
-
-  if (currentFreqHz != oldFreq) {
-    // Seçili clock’un frekansını güncelle + EEPROM’a kaydet
-    clkFreqHz[selectedClock] = currentFreqHz;
-    setSiFreq(currentFreqHz);
-    saveFreqToEEPROM((uint8_t)selectedClock);
-  }
-
+// --- Menü: seçili CLK butonu ya da encoder butonu açar/kapatır, UP/DOWN satır seçer,
+//     encoder değeri değiştirir ---
+void toggleMenu() {
+  menuOpen = !menuOpen;
+  clearScreen();
   drawScreen();
+}
+
+void changeMenuItem(int dir) {
+  menuItem = (menuItem + ITEM_COUNT + dir) % ITEM_COUNT;
+  drawScreen();
+}
+
+static uint8_t stepValue(uint8_t v, int dir, uint8_t lo, uint8_t hi) {
+  return constrain((int)v + dir, (int)lo, (int)hi);
+}
+
+void changeMenuValue(int dir) {
+  Channel &c = clk[selectedClock];
+  switch (menuItem) {
+    case ITEM_OUTPUT: c.on    = dir > 0; break;
+    case ITEM_POWER:  c.drive = stepValue(c.drive, dir, 0, 3); break;
+    case ITEM_MOD:    c.mod   = stepValue(c.mod, dir, 0, MOD_COUNT - 1); break;
+    case ITEM_TONE:
+      if (c.mod == MOD_OFF) return;
+      c.tone = stepValue(c.tone, dir, 1, TONE_MAX);
+      break;
+    case ITEM_RANGE:
+      if (c.mod == MOD_FM) c.dev = stepValue(c.dev, dir, 0, DEV_COUNT - 1);
+      // derinlik en fazla güç kademesi kadar inebilir; görünmeyen basamaklarda oyalanma
+      else if (c.mod == MOD_AM) c.depth = stepValue(min(c.depth, c.drive), dir, 0, c.drive);
+      else return;
+      break;
+  }
+  applyClocks();
+  markDirty();
 }
 
 void changeSelectedDigitPos(int dir) {
@@ -398,57 +485,85 @@ void changeSelectedDigitPos(int dir) {
   drawScreen();
 }
 
-// --- Clock buton davranışı (kısa bas = select, >=1s bas = toggle) ---
+// Buton basılı mı? Bırakıldı saymak için 20 ms boyunca kesintisiz HIGH ister (sıçrama filtresi).
+bool isDown(uint8_t pin) {
+  for (uint8_t i = 0; i < 20; i++) {
+    if (digitalRead(pin) == LOW) return true;
+    delay(1);
+  }
+  return false;
+}
+
+// --- Clock buton davranışı: kısa bas = seç, zaten seçiliyse menüyü aç/kapat; >=1s bas = çıkışı aç/kapat ---
 void handleClockButton(uint8_t pin, uint8_t clkIdx) {
-  if (digitalRead(pin) == LOW) {
-    unsigned long t0 = millis();
-    while (digitalRead(pin) == LOW) {
-      if (millis() - t0 >= 1000UL) {
-        // UZUN BASIŞ: toggle enable
-        clkEnabled[clkIdx] = !clkEnabled[clkIdx];
-        si5351.output_enable((si5351_clock)clkIdx, clkEnabled[clkIdx]);
-        saveState();
-        drawScreen();
-        while (digitalRead(pin) == LOW) { /* bekle */ }
-        delay(50);
-        return;
-      }
+  if (digitalRead(pin) == HIGH) return;
+
+  unsigned long t0 = millis();
+  while (isDown(pin)) {
+    if (millis() - t0 >= 1000UL) {
+      // UZUN BASIŞ: toggle enable
+      clk[clkIdx].on = !clk[clkIdx].on;
+      synth.apply(clk, clkIdx);
+      markDirty();
+      drawScreen();
+      while (isDown(pin)) { /* bırakılmasını bekle */ }
+      return;
     }
-    // KISA BASIŞ: seç + o clock’un frekansını ekrana/cihaza uygula
+  }
+
+  // KISA BASIŞ
+  if (selectedClock == clkIdx) {
+    toggleMenu();
+  } else {
     selectedClock = clkIdx;
-    currentFreqHz  = clkFreqHz[selectedClock];  // ekrana bu gelecek
-    setSiFreq(currentFreqHz);                   // hemen SI5351’de seçili clock’a uygula
-    saveState();
+    markDirty();
     drawScreen();
-    delay(150); // debounce
   }
 }
 
 void loop() {
   // encoder
-  if (encoderMove != 0) {
-    int m = encoderMove;
-    encoderMove = 0;
-    changeSelectedDigitValue(m);
+  noInterrupts();
+  int8_t moves = encoderMove;
+  encoderMove = 0;
+  interrupts();
+  if (moves != 0) {
+    void (*change)(int) = menuOpen ? changeMenuValue : changeSelectedDigitValue;
+    for (; moves > 0; moves--) change(+1);
+    for (; moves < 0; moves++) change(-1);
+    drawScreen();
   }
 
-  // digit seçimi butonları
+  // UP/DOWN: hane seçimi, menüde satır seçimi
   if (digitalRead(BUTTON_UP) == LOW) {
-    changeSelectedDigitPos(+1);
+    if (menuOpen) changeMenuItem(-1); else changeSelectedDigitPos(+1);
     delay(150);
   }
   if (digitalRead(BUTTON_DOWN) == LOW) {
-    changeSelectedDigitPos(-1);
+    if (menuOpen) changeMenuItem(+1); else changeSelectedDigitPos(-1);
     delay(150);
   }
 
-  if (digitalRead(SWITCH_CMD) == LOW) {
-    // ileride başka iş (menü vs.)
-    delay(150);
+  // encoder butonu: yalnızca basıldığı anda (pin takılı kalsa da program akar)
+  static bool swWasDown = true;
+  bool swDown = digitalRead(SWITCH_CMD) == LOW;
+  if (swDown != swWasDown) {
+    swWasDown = swDown;
+    if (swDown) toggleMenu();
+    delay(50); // debounce
   }
 
   // CLK0/1/2 butonları
   handleClockButton(BUTTON_CLK0, 0);
   handleClockButton(BUTTON_CLK1, 1);
   handleClockButton(BUTTON_CLK2, 2);
+
+  // PLL kilidini izle (okuma modülasyondan bir örnek çalar, o yüzden modülasyonda seyrek)
+  static unsigned long lastStatus = 0;
+  if (millis() - lastStatus >= (Modulator::active() ? 1000UL : 250UL)) {
+    lastStatus = millis();
+    drawStatus();
+  }
+
+  if (dirty && millis() - dirtySince >= SAVE_DELAY_MS) saveToEEPROM();
 }
